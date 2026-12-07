@@ -1,0 +1,221 @@
+from __future__ import annotations
+
+import json
+import random
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from typing import Any, Callable
+
+
+class WbApiError(Exception):
+    def __init__(self, status: int | None, message: str, request_id: str = ""):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+        self.request_id = request_id
+
+    @property
+    def retryable(self) -> bool:
+        return self.status is None or self.status == 429 or self.status == 406 or (
+            self.status is not None and self.status >= 500
+        )
+
+    @property
+    def auth_error(self) -> bool:
+        return self.status in {401, 403}
+
+
+@dataclass
+class Warehouse:
+    id: int
+    name: str
+
+
+class WbClient:
+    """Small WB API client on the standard library only.
+
+    The token is sent only in the Authorization header. It is never logged.
+    """
+
+    def __init__(
+        self,
+        token: str,
+        content_api_url: str,
+        marketplace_api_url: str,
+        max_retries: int = 5,
+        min_interval_seconds: float = 1.1,
+        timeout_seconds: float = 30.0,
+        sleep: Callable[[float], None] = time.sleep,
+        logger: Callable[[str, dict], None] | None = None,
+    ):
+        self._token = token
+        self.content_api_url = content_api_url.rstrip("/")
+        self.marketplace_api_url = marketplace_api_url.rstrip("/")
+        self.max_retries = max_retries
+        self.min_interval_seconds = min_interval_seconds
+        self.timeout_seconds = timeout_seconds
+        self._sleep = sleep
+        self._logger = logger or (lambda event, data: None)
+        self._last_request_at = 0.0
+
+    def _pace(self) -> None:
+        if self.min_interval_seconds <= 0:
+            return
+        wait = self._last_request_at + self.min_interval_seconds - time.monotonic()
+        if wait > 0:
+            self._sleep(wait)
+
+    def _request_once(self, method: str, url: str, body: dict | None) -> Any:
+        self._pace()
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        request = urllib.request.Request(
+            url,
+            data=data,
+            method=method,
+            headers={
+                "Authorization": self._token,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+        )
+        self._last_request_at = time.monotonic()
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout_seconds) as resp:
+                raw = resp.read()
+                if not raw:
+                    return None
+                return json.loads(raw.decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", errors="replace")
+            request_id = ""
+            message = raw[:500]
+            try:
+                parsed = json.loads(raw)
+                request_id = str(parsed.get("requestId", ""))
+                message = str(
+                    parsed.get("detail") or parsed.get("title") or parsed.get("message") or raw[:500]
+                )
+            except (ValueError, AttributeError):
+                pass
+            error = WbApiError(exc.code, message, request_id)
+            error.retry_after = exc.headers.get("Retry-After") if exc.headers else None  # type: ignore[attr-defined]
+            raise error from None
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            raise WbApiError(None, f"network error: {exc}") from None
+
+    def request(self, method: str, url: str, body: dict | None = None) -> Any:
+        attempt = 0
+        while True:
+            try:
+                return self._request_once(method, url, body)
+            except WbApiError as exc:
+                attempt += 1
+                if not exc.retryable or attempt > self.max_retries:
+                    raise
+                delay = self._retry_delay(exc, attempt)
+                self._logger(
+                    "wb_retry",
+                    {
+                        "method": method,
+                        "status": exc.status,
+                        "attempt": attempt,
+                        "delay_seconds": round(delay, 2),
+                        "request_id": exc.request_id,
+                    },
+                )
+                self._sleep(delay)
+
+    @staticmethod
+    def _retry_delay(exc: WbApiError, attempt: int) -> float:
+        retry_after = getattr(exc, "retry_after", None)
+        if retry_after:
+            try:
+                return min(300.0, max(1.0, float(retry_after)))
+            except ValueError:
+                pass
+        base = min(60.0, 2.0**attempt)
+        return base + random.uniform(0, base * 0.25)
+
+    def list_warehouses(self) -> list[Warehouse]:
+        data = self.request("GET", f"{self.marketplace_api_url}/api/v3/warehouses")
+        return [
+            Warehouse(id=int(item["id"]), name=str(item.get("name", "")))
+            for item in (data or [])
+        ]
+
+    def resolve_warehouse(self, name: str, warehouse_id: int | None) -> Warehouse:
+        warehouses = self.list_warehouses()
+        if warehouse_id is not None:
+            for warehouse in warehouses:
+                if warehouse.id == warehouse_id:
+                    return warehouse
+            raise WbApiError(None, f"warehouse id {warehouse_id} not found")
+        matches = [w for w in warehouses if w.name.strip().lower() == name.strip().lower()]
+        if len(matches) == 1:
+            return matches[0]
+        available = ", ".join(f"{w.name} ({w.id})" for w in warehouses)
+        raise WbApiError(
+            None,
+            f"warehouse named {name!r} not found or ambiguous. Available: {available}",
+        )
+
+    def barcode_to_chrt_map(self) -> dict[str, int]:
+        """Build barcode -> chrtId from all cards (sizes[].skus -> sizes[].chrtID)."""
+        mapping: dict[str, int] = {}
+        cursor: dict[str, Any] = {"limit": 100}
+        while True:
+            body = {
+                "settings": {
+                    "sort": {"ascending": True},
+                    "filter": {"withPhoto": -1},
+                    "cursor": cursor,
+                }
+            }
+            data = self.request(
+                "POST", f"{self.content_api_url}/content/v2/get/cards/list", body
+            ) or {}
+            cards = data.get("cards", [])
+            if not cards:
+                break
+            for card in cards:
+                for size in card.get("sizes", []):
+                    chrt_id = size.get("chrtID")
+                    if chrt_id is None:
+                        continue
+                    for barcode in size.get("skus", []):
+                        mapping[str(barcode)] = int(chrt_id)
+            cur = data.get("cursor", {})
+            if int(cur.get("total", 0)) < 100:
+                break
+            cursor = {
+                "limit": 100,
+                "updatedAt": cur["updatedAt"],
+                "nmID": cur["nmID"],
+            }
+        return mapping
+
+    def update_stocks(self, warehouse_id: int, stocks: dict[int, int]) -> None:
+        body = {
+            "stocks": [
+                {"chrtId": chrt_id, "amount": amount}
+                for chrt_id, amount in stocks.items()
+            ]
+        }
+        self.request(
+            "PUT", f"{self.marketplace_api_url}/api/v3/stocks/{warehouse_id}", body
+        )
+
+    def get_stocks(self, warehouse_id: int, chrt_ids: list[int]) -> dict[int, int]:
+        result: dict[int, int] = {}
+        for start in range(0, len(chrt_ids), 1000):
+            chunk = chrt_ids[start : start + 1000]
+            data = self.request(
+                "POST",
+                f"{self.marketplace_api_url}/api/v3/stocks/{warehouse_id}",
+                {"chrtIds": chunk},
+            ) or {}
+            for item in data.get("stocks", []):
+                result[int(item["chrtId"])] = int(item["amount"])
+        return result
