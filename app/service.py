@@ -74,7 +74,8 @@ class StockSyncService:
         self.confirm = confirm
         self._warehouse: Warehouse | None = None
         self._last_file_hash = ""
-        self._last_full_sync_epoch = 0.0
+        # Unknown-barcode refresh bookkeeping lives in persisted state,
+        # so restarts do not re-download all cards either.
 
     def warehouse(self) -> Warehouse:
         if self._warehouse is None:
@@ -83,16 +84,19 @@ class StockSyncService:
             )
         return self._warehouse
 
-    def _mapping(self, context: str, force_refresh: bool = False) -> dict[str, int]:
+    def _mapping(
+        self, context: str, force_refresh: bool = False
+    ) -> tuple[dict[str, int], bool]:
+        """Return (mapping, fetched_fresh)."""
         if not force_refresh:
             cached = self.state.cached_mapping(
                 context, self.config.mapping_cache_ttl_seconds
             )
             if cached:
-                return cached
+                return cached, False
         mapping = self.client.barcode_to_chrt_map()
         self.state.set_mapping(context, mapping)
-        return mapping
+        return mapping, True
 
     def _send_batch(
         self, warehouse_id: int, batch: dict[int, int], report: RunReport
@@ -109,6 +113,8 @@ class StockSyncService:
                 self.client.update_stocks(warehouse_id, batch)
             return dict(batch)
         except WbApiError as exc:
+            if exc.auth_error:
+                report.error = f"WB API auth error {exc.status}: {exc.message}"
             if exc.auth_error or exc.retryable or len(batch) == 1:
                 for chrt_id, amount in batch.items():
                     report.failures.append(
@@ -150,8 +156,11 @@ class StockSyncService:
         report.duration_seconds = time.monotonic() - started
         report.failed = len(report.failures)
         if report.status == "running":
-            report.status = "partial" if report.failures else "ok"
-            if self.config.dry_run:
+            if report.failures:
+                report.status = "partial" if report.updated else "error"
+            else:
+                report.status = "ok"
+            if self.config.dry_run and not report.failures:
                 report.status = "dry_run"
         self.state.set_report(report.to_dict())
         self.state.save()
@@ -182,33 +191,84 @@ class StockSyncService:
         report.warehouse = warehouse.name
         report.warehouse_id = warehouse.id
         context = self.state.context_key(
-            self.config.marketplace_api_url, warehouse.id
+            self.config.marketplace_api_url,
+            warehouse.id,
+            content_api_url=self.config.content_api_url,
+            token=self.config.token,
         )
 
         if snapshot.missing or snapshot.empty:
             self._handle_missing_file(report, warehouse, context)
             return
 
-        mapping = self._mapping(context)
+        mapping, fetched_fresh = self._mapping(context)
         totals, unknown = aggregate_by_chrt(snapshot.rows, mapping)
-        if unknown:
-            # A new product may have appeared in WB since the mapping was cached.
-            mapping = self._mapping(context, force_refresh=True)
-            totals, unknown = aggregate_by_chrt(snapshot.rows, mapping)
+        if unknown and not fetched_fresh:
+            # A new product may have appeared in WB since the mapping was
+            # cached. Refresh at most once per cache TTL for the same set of
+            # unknown barcodes, otherwise permanently unknown barcodes in
+            # the file would force a full cards download every minute.
+            unknown_barcodes = sorted({p.barcode for p in unknown})
+            saved = self.state.data.get("unknown_refresh") or {}
+            refresh_due = (
+                saved.get("context") != context
+                or saved.get("barcodes") != unknown_barcodes
+                or time.time() - float(saved.get("epoch", 0))
+                >= max(60, self.config.mapping_cache_ttl_seconds)
+            )
+            if refresh_due:
+                self.state.data["unknown_refresh"] = {
+                    "context": context,
+                    "barcodes": unknown_barcodes,
+                    "epoch": time.time(),
+                }
+                mapping, _ = self._mapping(context, force_refresh=True)
+                totals, unknown = aggregate_by_chrt(snapshot.rows, mapping)
         report.problems.extend(p.to_dict() for p in unknown)
         report.products = len(totals)
 
+        if (
+            self.config.max_unknown_ratio > 0
+            and snapshot.rows
+            and len(unknown) / len(snapshot.rows) > self.config.max_unknown_ratio
+        ):
+            report.status = "error"
+            report.error = (
+                f"{len(unknown)} of {len(snapshot.rows)} barcodes are not in WB "
+                "cards; refusing to sync, the file or token may belong to "
+                "another seller (MAX_UNKNOWN_RATIO=0 disables this guard)"
+            )
+            return
+
         last_sent = self.state.last_sent(context)
+        last_full = self.state.last_full_sync_epoch
+        if last_sent and last_full == 0:
+            # State from before full-sync tracking existed: start the
+            # periodic timer now instead of forcing a full resend.
+            last_full = time.time()
+            self.state.data["last_full_sync_epoch"] = last_full
         full_sync_due = (
             force_full
             or not last_sent
             or (
                 self.config.full_sync_interval_seconds > 0
-                and time.time() - self._last_full_sync_epoch
+                and time.time() - last_full
                 >= self.config.full_sync_interval_seconds
-                and self._last_full_sync_epoch > 0
             )
         )
+
+        if (
+            self.config.min_known_products_ratio > 0
+            and last_sent
+            and len(totals) < len(last_sent) * self.config.min_known_products_ratio
+        ):
+            report.status = "error"
+            report.error = (
+                f"file has {len(totals)} products, previously known "
+                f"{len(last_sent)}; refusing to sync a possibly truncated "
+                "export (MIN_KNOWN_PRODUCTS_RATIO=0 disables this guard)"
+            )
+            return
         if snapshot.content_hash == self._last_file_hash and not full_sync_due:
             report.status = "skipped"
             report.note = "stocks.csv unchanged since the last pass"
@@ -245,6 +305,8 @@ class StockSyncService:
         for start in range(0, len(items), self.config.batch_size):
             batch = dict(items[start : start + self.config.batch_size])
             accepted.update(self._send_batch(warehouse.id, batch, report))
+            if report.error.startswith("WB API auth error"):
+                break
         report.updated = 0 if self.config.dry_run else len(accepted)
         if self.config.dry_run:
             report.note = "dry run: nothing was sent to WB"
@@ -253,10 +315,16 @@ class StockSyncService:
             merged = dict(last_sent)
             merged.update(accepted)
             # Products that disappeared from the file keep their WB stock.
-            self.state.set_last_sent(context, merged)
-            if full_sync_due and not report.failures:
-                self._last_full_sync_epoch = time.time()
-        self._last_file_hash = snapshot.content_hash
+            self.state.set_last_sent(
+                context,
+                merged,
+                full_sync=full_sync_due and not report.failures,
+            )
+        # Only remember the file as done when everything went through:
+        # failed items must be retried on the next pass even if the
+        # file itself does not change.
+        if not report.failures:
+            self._last_file_hash = snapshot.content_hash
 
     def _handle_missing_file(
         self, report: RunReport, warehouse: Warehouse, context: str
@@ -269,11 +337,24 @@ class StockSyncService:
             )
             return
         last_sent = self.state.last_sent(context)
-        if not last_sent:
+        mapping, _ = self._mapping(context)
+        zeros = {chrt: 0 for chrt in set(mapping.values()) | set(last_sent)}
+        if not zeros:
             report.status = "error"
             report.error = "stocks.csv is missing or empty and no known products to zero"
             return
-        zeros = {chrt: 0 for chrt in last_sent}
+        if (
+            self.config.confirm_first_run
+            and not self.config.dry_run
+            and self.confirm is not None
+            and not self.confirm(
+                f"stocks.csv is missing or empty. Zero {len(zeros)} products "
+                f"on warehouse {warehouse.name!r}? [y/N] "
+            )
+        ):
+            report.status = "skipped"
+            report.note = "zeroing was not confirmed"
+            return
         report.products = len(zeros)
         report.changed = len(zeros)
         accepted: dict[int, int] = {}
@@ -281,6 +362,8 @@ class StockSyncService:
         for start in range(0, len(items), self.config.batch_size):
             batch = dict(items[start : start + self.config.batch_size])
             accepted.update(self._send_batch(warehouse.id, batch, report))
+            if report.error.startswith("WB API auth error"):
+                break
         report.updated = 0 if self.config.dry_run else len(accepted)
         report.note = "stocks.csv missing or empty; all known stocks zeroed"
         if not self.config.dry_run:

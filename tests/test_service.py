@@ -143,17 +143,92 @@ class ServiceTest(unittest.TestCase):
             self.assertEqual(report.failed, 1)
             self.assertEqual(report.failures[0]["chrtId"], 2)
 
-    def test_unknown_barcode_refreshes_mapping_once(self):
+    def test_unknown_barcode_refreshes_cached_mapping_once(self):
         with tempfile.TemporaryDirectory() as tmp_name:
             tmp = Path(tmp_name)
             csv_path = write_csv(tmp, "баркод;остаток\n111;10\n999;7\n")
-            client = FakeClient({"111": 1})
-            service = make_service(tmp, make_config(tmp, csv_path), client)
+            client = FakeClient({"111": 1, "999": 9})
+            config = make_config(tmp, csv_path)
+            service = make_service(tmp, config, client)
+            # Simulate a stale cached mapping without the new barcode.
+            context = service.state.context_key(
+                config.marketplace_api_url,
+                686143,
+                content_api_url=config.content_api_url,
+                token=config.token,
+            )
+            service.state.set_mapping(context, {"111": 1})
 
             report = service.run_once()
             self.assertEqual(report.status, "ok")
-            self.assertEqual(client.mapping_calls, 2)
-            self.assertEqual(len(report.problems), 1)
+            self.assertEqual(client.mapping_calls, 1)
+            self.assertEqual(report.products, 2)
+
+            # A permanently unknown barcode must not force a cards
+            # download on every pass.
+            write_csv(tmp, "баркод;остаток\n111;10\n888;7\n")
+            service.run_once()
+            calls_after_first_unknown = client.mapping_calls
+            write_csv(tmp, "баркод;остаток\n111;11\n888;7\n")
+            service.run_once()
+            self.assertEqual(client.mapping_calls, calls_after_first_unknown)
+
+            # Same after a restart: bookkeeping is persisted in state.
+            restarted = make_service(tmp, config, client)
+            write_csv(tmp, "баркод;остаток\n111;12\n888;7\n")
+            restarted.run_once()
+            self.assertEqual(client.mapping_calls, calls_after_first_unknown)
+
+    def test_failed_items_are_retried_on_next_pass_with_same_file(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            csv_path = write_csv(tmp, "баркод;остаток\n111;10\n222;20\n")
+            client = FakeClient({"111": 1, "222": 2}, fail_chrt={2})
+            service = make_service(tmp, make_config(tmp, csv_path), client)
+
+            self.assertEqual(service.run_once().status, "partial")
+            client.fail_chrt = set()
+            report = service.run_once()
+            self.assertEqual(report.status, "ok")
+            self.assertEqual(client.sent[-1], {2: 20})
+
+    def test_truncated_file_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            rows = "".join(f"{1000 + i};10\n" for i in range(10))
+            csv_path = write_csv(tmp, "баркод;остаток\n" + rows)
+            mapping = {str(1000 + i): i for i in range(10)}
+            client = FakeClient(mapping)
+            service = make_service(tmp, make_config(tmp, csv_path), client)
+            self.assertEqual(service.run_once().status, "ok")
+
+            write_csv(tmp, "баркод;остаток\n1000;10\n")
+            report = service.run_once()
+            self.assertEqual(report.status, "error")
+            self.assertIn("truncated", report.error)
+
+    def test_mostly_unknown_barcodes_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            csv_path = write_csv(
+                tmp, "баркод;остаток\n111;10\n" + "".join(f"90{i};1\n" for i in range(10))
+            )
+            client = FakeClient({"111": 1})
+            service = make_service(tmp, make_config(tmp, csv_path), client)
+            report = service.run_once()
+            self.assertEqual(report.status, "error")
+            self.assertEqual(client.sent, [])
+
+    def test_zero_on_missing_file_zeroes_all_card_products(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            csv_path = tmp / "stocks.csv"
+            client = FakeClient({"111": 1, "222": 2})
+            config = make_config(tmp, csv_path, zero_on_missing_file=True)
+            service = make_service(tmp, config, client)
+            report = service.run_once()
+            self.assertEqual(report.status, "ok")
+            self.assertEqual(client.sent, [{1: 0, 2: 0}])
 
     def test_first_run_confirmation_can_stop_the_pass(self):
         with tempfile.TemporaryDirectory() as tmp_name:

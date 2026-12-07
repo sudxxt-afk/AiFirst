@@ -37,6 +37,11 @@ def main(argv: list[str] | None = None) -> int:
         "--yes", action="store_true", help="confirm the first run without asking"
     )
     parser.add_argument("--csv", help="path to stocks.csv (overrides STOCKS_CSV_PATH)")
+    parser.add_argument("--warehouse-name", help="warehouse name (overrides WB_WAREHOUSE_NAME)")
+    parser.add_argument("--warehouse-id", type=int, help="warehouse id (overrides WB_WAREHOUSE_ID)")
+    parser.add_argument("--content-api-url", help="content API base URL")
+    parser.add_argument("--marketplace-api-url", help="marketplace API base URL")
+    parser.add_argument("--status-port", type=int, help="status page port")
     args = parser.parse_args(argv)
 
     config = Config.from_env()
@@ -46,6 +51,18 @@ def main(argv: list[str] | None = None) -> int:
         object.__setattr__(config, "dry_run", True)
     if args.yes:
         object.__setattr__(config, "confirm_first_run", False)
+    if args.warehouse_name:
+        object.__setattr__(config, "warehouse_name", args.warehouse_name)
+    if args.warehouse_id:
+        object.__setattr__(config, "warehouse_id", args.warehouse_id)
+    if args.content_api_url:
+        object.__setattr__(config, "content_api_url", args.content_api_url.rstrip("/"))
+    if args.marketplace_api_url:
+        object.__setattr__(
+            config, "marketplace_api_url", args.marketplace_api_url.rstrip("/")
+        )
+    if args.status_port:
+        object.__setattr__(config, "status_port", args.status_port)
 
     errors = config.validate()
     if errors:
@@ -81,13 +98,20 @@ def main(argv: list[str] | None = None) -> int:
         )
         if report.error:
             print(report.error, file=sys.stderr)
+        if report.status == "skipped" and "not confirmed" in report.note:
+            return 1
         if report.status in {"ok", "dry_run", "skipped"}:
             return 0
         return 2 if report.status == "partial" else 1
 
-    server = start_status_server(
-        config.status_host, config.status_port, lambda: state.last_report
-    )
+    server = None
+    try:
+        server = start_status_server(
+            config.status_host, config.status_port, lambda: state.last_report
+        )
+    except OSError as exc:
+        # A busy status port must not stop stock synchronization.
+        logger("status_server_failed", {"error": str(exc), "port": config.status_port})
     logger(
         "service_started",
         {
@@ -107,7 +131,8 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         logger("service_stopped", {})
     finally:
-        server.shutdown()
+        if server is not None:
+            server.shutdown()
     return 0
 
 

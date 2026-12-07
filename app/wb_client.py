@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import random
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -86,7 +88,10 @@ class WbClient:
                 raw = resp.read()
                 if not raw:
                     return None
-                return json.loads(raw.decode("utf-8"))
+                try:
+                    return json.loads(raw.decode("utf-8"))
+                except ValueError:
+                    raise WbApiError(None, "WB API returned invalid JSON") from None
         except urllib.error.HTTPError as exc:
             raw = exc.read().decode("utf-8", errors="replace")
             request_id = ""
@@ -134,7 +139,16 @@ class WbClient:
             try:
                 return min(300.0, max(1.0, float(retry_after)))
             except ValueError:
-                pass
+                try:
+                    when = parsedate_to_datetime(retry_after)
+                    if when.tzinfo is None:
+                        when = when.replace(tzinfo=timezone.utc)
+                    return min(
+                        300.0,
+                        max(1.0, (when - datetime.now(timezone.utc)).total_seconds()),
+                    )
+                except (TypeError, ValueError):
+                    pass
         base = min(60.0, 2.0**attempt)
         return base + random.uniform(0, base * 0.25)
 
@@ -152,7 +166,10 @@ class WbClient:
                 if warehouse.id == warehouse_id:
                     return warehouse
             raise WbApiError(None, f"warehouse id {warehouse_id} not found")
-        matches = [w for w in warehouses if w.name.strip().lower() == name.strip().lower()]
+        def normalize(value: str) -> str:
+            return " ".join(value.strip().casefold().split())
+
+        matches = [w for w in warehouses if normalize(w.name) == normalize(name)]
         if len(matches) == 1:
             return matches[0]
         available = ", ".join(f"{w.name} ({w.id})" for w in warehouses)
@@ -187,7 +204,7 @@ class WbClient:
                     for barcode in size.get("skus", []):
                         mapping[str(barcode)] = int(chrt_id)
             cur = data.get("cursor", {})
-            if int(cur.get("total", 0)) < 100:
+            if int(cur.get("total", 0)) < 100 or not cur.get("updatedAt") or not cur.get("nmID"):
                 break
             cursor = {
                 "limit": 100,
