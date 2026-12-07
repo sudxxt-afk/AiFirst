@@ -1,5 +1,13 @@
 # Синхронизация остатков Wildberries FBS
 
+![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
+![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen)
+![Tests](https://img.shields.io/badge/tests-29%20passing-brightgreen)
+![Version](https://img.shields.io/badge/version-1.1.0-blue)
+![Docker](https://img.shields.io/badge/Docker-ready-2496ED?logo=docker&logoColor=white)
+![WB API](https://img.shields.io/badge/WB%20API-marketplace%20%2B%20content-purple)
+![Verified](https://img.shields.io/badge/verified-read--back%20check-success)
+
 Сервис, который раз в минуту читает `stocks.csv` из папки обмена и приводит
 остатки на складе продавца в Wildberries к значениям из файла. Точными
 абсолютными значениями, пачками, с проверкой результата чтением обратно
