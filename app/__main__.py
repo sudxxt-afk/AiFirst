@@ -71,7 +71,12 @@ def main(argv: list[str] | None = None) -> int:
         print("Copy .env.example to .env and fill it in.", file=sys.stderr)
         return 1
 
-    logger = JsonLogger(config.log_path)
+    logger = JsonLogger(
+        config.log_path,
+        log_format=config.log_format,
+        log_level=config.log_level,
+        log_color=config.log_color,
+    )
     state = StateStore(config.state_path)
     client = WbClient(
         token=config.token,

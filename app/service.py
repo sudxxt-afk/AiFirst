@@ -141,6 +141,11 @@ class StockSyncService:
     def run_once(self, force_full: bool = False) -> RunReport:
         report = RunReport()
         started = time.monotonic()
+        self.logger(
+            "run_started",
+            {"csv": str(self.config.stocks_csv_path), "dry_run": self.config.dry_run},
+            level="DEBUG",
+        )
         try:
             self._run(report, force_full=force_full)
         except CsvChangedDuringRead as exc:
@@ -168,11 +173,18 @@ class StockSyncService:
             "run_finished",
             {
                 "status": report.status,
+                "warehouse": report.warehouse,
+                "warehouse_id": report.warehouse_id,
+                "duration_seconds": round(report.duration_seconds, 2),
+                "total_rows": report.total_rows,
                 "products": report.products,
                 "changed": report.changed,
                 "updated": report.updated,
                 "failed": report.failed,
+                "batches": report.batches,
                 "problems": len(report.problems),
+                "problem_examples": report.problems[:5],
+                "failure_examples": report.failures[:5],
                 "error": report.error,
                 "note": report.note,
             },

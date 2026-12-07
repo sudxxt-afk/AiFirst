@@ -76,6 +76,9 @@ class Config:
     # 0 disables a guard.
     min_known_products_ratio: float = 0.2
     max_unknown_ratio: float = 0.9
+    log_format: str = "auto"  # auto | pretty | json
+    log_level: str = "INFO"
+    log_color: str = "auto"  # auto | always | never
 
     @classmethod
     def from_env(cls, dotenv_path: Path | None = None) -> "Config":
@@ -122,6 +125,9 @@ class Config:
                 1.0, max(0.0, _float("MIN_KNOWN_PRODUCTS_RATIO", 0.2))
             ),
             max_unknown_ratio=min(1.0, max(0.0, _float("MAX_UNKNOWN_RATIO", 0.9))),
+            log_format=os.getenv("LOG_FORMAT", "auto").strip().lower(),
+            log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper(),
+            log_color=os.getenv("LOG_COLOR", "auto").strip().lower(),
         )
 
     def validate(self) -> list[str]:
@@ -136,4 +142,10 @@ class Config:
         ):
             if not url.startswith(("https://", "http://")):
                 errors.append(f"{name} must start with https://")
+        if self.log_format not in {"auto", "pretty", "json"}:
+            errors.append("LOG_FORMAT must be auto, pretty or json")
+        if self.log_level not in {"DEBUG", "INFO", "WARNING", "ERROR"}:
+            errors.append("LOG_LEVEL must be DEBUG, INFO, WARNING or ERROR")
+        if self.log_color not in {"auto", "always", "never"}:
+            errors.append("LOG_COLOR must be auto, always or never")
         return errors

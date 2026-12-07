@@ -13,18 +13,130 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
-class JsonLogger:
-    """Structured log without tokens and without request/response bodies."""
+LEVELS = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40}
+
+_LEVEL_STYLE = {
+    "DEBUG": ("·", "\033[2m"),
+    "INFO": ("✓", "\033[32m"),
+    "WARNING": ("⚠", "\033[33m"),
+    "ERROR": ("✗", "\033[31m"),
+}
+_RESET = "\033[0m"
+_DIM = "\033[2m"
+_BOLD = "\033[1m"
+
+
+def _event_level(event: str, data: dict[str, Any]) -> str:
+    if event in {"status_server_failed"}:
+        return "ERROR"
+    if event == "wb_retry":
+        return "WARNING"
+    if event == "run_finished":
+        status = data.get("status")
+        if status == "error":
+            return "ERROR"
+        if status == "partial":
+            return "WARNING"
+    return "INFO"
+
+
+def _pretty_message(event: str, data: dict[str, Any]) -> str:
+    if event == "service_started":
+        return (
+            f"Сервис запущен · статус {data.get('status_url')} · "
+            f"файл {data.get('csv')} каждые {data.get('poll_interval_seconds')} c · "
+            f"склад «{data.get('warehouse_name')}»"
+            + (" · dry-run" if data.get("dry_run") else "")
+        )
+    if event == "service_stopped":
+        return "Сервис остановлен"
+    if event == "status_server_failed":
+        return (
+            f"Страница статуса не поднялась на порту {data.get('port')}: "
+            f"{data.get('error')}. Синхронизация продолжается"
+        )
+    if event == "wb_retry":
+        return (
+            f"WB ответил {data.get('status') or 'сетевой ошибкой'}, "
+            f"повтор {data.get('attempt')} через {data.get('delay_seconds')} c"
+        )
+    if event == "run_started":
+        return f"Проход начат · {data.get('csv')}"
+    if event == "run_finished":
+        status = data.get("status")
+        duration = data.get("duration_seconds")
+        tail = f" · {duration} c" if duration is not None else ""
+        if status == "error":
+            return f"Проход завершился ошибкой: {data.get('error')}{tail}"
+        if status == "skipped":
+            return f"Проход пропущен: {data.get('note')}{tail}"
+        if status == "dry_run":
+            return (
+                f"Dry-run: отправилось бы {data.get('changed')} из "
+                f"{data.get('products')} товаров, проблемных строк "
+                f"{data.get('problems')}{tail}"
+            )
+        if status == "partial":
+            return (
+                f"Проход частично: обновлено {data.get('updated')}, "
+                f"не прошло {data.get('failed')}, проблемных строк "
+                f"{data.get('problems')}{tail}"
+            )
+        return (
+            f"Проход завершён: товаров {data.get('products')}, "
+            f"изменено {data.get('changed')}, обновлено {data.get('updated')}, "
+            f"проблемных строк {data.get('problems')}{tail}"
+        )
+    details = " ".join(f"{key}={value}" for key, value in data.items())
+    return f"{event} {details}".strip()
+
+
+class Logger:
+    """Human-readable console log, structured JSON log in the file.
+
+    Console format is pretty in a terminal and JSON otherwise
+    (LOG_FORMAT=auto|pretty|json). The file always gets JSON lines
+    with rotation. Tokens and request/response bodies are never logged.
+    """
 
     MAX_BYTES = 5_000_000
     BACKUPS = 3
 
-    def __init__(self, log_path: Path | None, echo: bool = True):
+    def __init__(
+        self,
+        log_path: Path | None,
+        echo: bool = True,
+        log_format: str = "auto",
+        log_level: str = "INFO",
+        log_color: str = "auto",
+    ):
         self.log_path = log_path
         self.echo = echo
+        self.log_format = log_format
+        self.min_level = LEVELS.get(log_level.upper(), LEVELS["INFO"])
+        self.log_color = log_color
         self._lock = threading.Lock()
         if log_path is not None:
             log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def _use_pretty(self) -> bool:
+        if self.log_format == "pretty":
+            return True
+        if self.log_format == "json":
+            return False
+        import sys
+
+        return sys.stdout.isatty()
+
+    def _use_color(self) -> bool:
+        if self.log_color == "always":
+            return True
+        if self.log_color == "never":
+            return False
+        import os
+        import sys
+
+        return sys.stdout.isatty() and "NO_COLOR" not in os.environ
 
     def _rotate_if_needed(self, incoming_bytes: int) -> None:
         if self.log_path is None or not self.log_path.is_file():
@@ -39,16 +151,49 @@ class JsonLogger:
             if source.is_file():
                 source.replace(target)
 
-    def __call__(self, event: str, data: dict[str, Any]) -> None:
-        record = {"time": now_iso(), "event": event, **data}
+    def format_pretty(self, event: str, data: dict[str, Any], level: str) -> str:
+        icon, color = _LEVEL_STYLE.get(level, _LEVEL_STYLE["INFO"])
+        if event == "wb_retry":
+            icon = "↻"
+        elif event == "service_started":
+            icon = "▶"
+        elif event == "run_started":
+            icon = "…"
+        elif data.get("status") == "skipped":
+            icon = "•"
+        elif data.get("status") == "dry_run":
+            icon = "◐"
+        clock = datetime.now().strftime("%H:%M:%S")
+        message = _pretty_message(event, data)
+        if self._use_color():
+            return (
+                f"{_DIM}{clock}{_RESET} {color}{icon}{_RESET} "
+                f"{_BOLD}{level:<7}{_RESET} {message}"
+            )
+        return f"{clock} {icon} {level:<7} {message}"
+
+    def __call__(
+        self, event: str, data: dict[str, Any], level: str | None = None
+    ) -> None:
+        level = (level or _event_level(event, data)).upper()
+        if LEVELS.get(level, LEVELS["INFO"]) < self.min_level:
+            return
+        record = {"time": now_iso(), "level": level, "event": event, **data}
         line = json.dumps(record, ensure_ascii=False)
         with self._lock:
             if self.echo:
-                print(line, flush=True)
+                if self._use_pretty():
+                    print(self.format_pretty(event, data, level), flush=True)
+                else:
+                    print(line, flush=True)
             if self.log_path is not None:
                 self._rotate_if_needed(len(line.encode("utf-8")) + 1)
                 with self.log_path.open("a", encoding="utf-8") as fh:
                     fh.write(line + "\n")
+
+
+# Backwards-compatible name.
+JsonLogger = Logger
 
 
 class StateStore:
