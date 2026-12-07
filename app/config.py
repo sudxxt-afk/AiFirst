@@ -81,6 +81,7 @@ class Config:
     log_format: str = "auto"  # auto | pretty | json
     log_level: str = "INFO"
     log_color: str = "auto"  # auto | always | never
+    alert_webhook_url: str = ""
 
     @classmethod
     def from_env(cls, dotenv_path: Path | None = None) -> "Config":
@@ -132,6 +133,7 @@ class Config:
             log_format=os.getenv("LOG_FORMAT", "auto").strip().lower(),
             log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper(),
             log_color=os.getenv("LOG_COLOR", "auto").strip().lower(),
+            alert_webhook_url=os.getenv("ALERT_WEBHOOK_URL", "").strip(),
         )
 
     def validate(self) -> list[str]:
@@ -152,4 +154,10 @@ class Config:
             errors.append("LOG_LEVEL must be DEBUG, INFO, WARNING or ERROR")
         if self.log_color not in {"auto", "always", "never"}:
             errors.append("LOG_COLOR must be auto, always or never")
+        if self.alert_webhook_url and not self.alert_webhook_url.startswith(
+            ("https://", "http://")
+        ):
+            errors.append("ALERT_WEBHOOK_URL must start with https://")
+        if not 1 <= self.status_port <= 65535:
+            errors.append("STATUS_PORT must be between 1 and 65535")
         return errors

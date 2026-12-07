@@ -30,6 +30,16 @@ def _render(report: dict) -> str:
         for f in failures
     ) or '<tr><td colspan="4">нет</td></tr>'
 
+    history = report.get("history", [])[-10:][::-1]
+    history_rows = "".join(
+        "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
+            esc(h.get("finished_at")), esc(h.get("status")),
+            esc(h.get("updated")), esc(h.get("failed")),
+            esc(h.get("duration_seconds")),
+        )
+        for h in history
+    ) or '<tr><td colspan="5">нет</td></tr>'
+
     return f"""<!doctype html>
 <html lang="ru"><head><meta charset="utf-8">
 <meta http-equiv="refresh" content="30">
@@ -53,6 +63,8 @@ td,th{{border:1px solid #ccc;padding:.35rem .6rem;text-align:left}}
 <p>{esc(report.get('error'))}</p><p>{esc(report.get('note'))}</p>
 <h2>Проблемные строки файла</h2>
 <table><tr><th>Строка</th><th>Баркод</th><th>Остаток</th><th>Причина</th></tr>{problem_rows}</table>
+<h2>Последние проходы</h2>
+<table><tr><th>Время</th><th>Статус</th><th>Обновлено</th><th>Упало</th><th>Секунд</th></tr>{history_rows}</table>
 <h2>Не обновилось в WB</h2>
 <table><tr><th>chrtId</th><th>Остаток</th><th>HTTP</th><th>Ошибка</th></tr>{failure_rows}</table>
 </body></html>"""

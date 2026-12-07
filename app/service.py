@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
 import time
+import urllib.request
+import uuid
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -14,6 +17,7 @@ MAX_REPORT_ITEMS = 100
 
 @dataclass
 class RunReport:
+    run_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     started_at: str = field(default_factory=now_iso)
     finished_at: str = ""
     duration_seconds: float = 0.0
@@ -22,6 +26,8 @@ class RunReport:
     warehouse_id: int | None = None
     file_missing: bool = False
     file_empty: bool = False
+    file_hash: str = ""
+    file_size: int = 0
     total_rows: int = 0
     valid_rows: int = 0
     products: int = 0
@@ -41,6 +47,7 @@ class RunReport:
 
     def to_dict(self) -> dict:
         return {
+            "run_id": self.run_id,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "duration_seconds": round(self.duration_seconds, 2),
@@ -49,6 +56,8 @@ class RunReport:
             "warehouse_id": self.warehouse_id,
             "file_missing": self.file_missing,
             "file_empty": self.file_empty,
+            "file_hash": self.file_hash,
+            "file_size": self.file_size,
             "total_rows": self.total_rows,
             "valid_rows": self.valid_rows,
             "products": self.products,
@@ -189,6 +198,7 @@ class StockSyncService:
 
     def run_once(self, force_full: bool = False) -> RunReport:
         report = RunReport()
+        previous_status = self.state.last_report.get("status", "")
         started = time.monotonic()
         stats_before = dict(getattr(self.client, "stats", {}))
         expiry = token_expiry_epoch(self.config.token)
@@ -232,7 +242,9 @@ class StockSyncService:
         self.logger(
             "run_finished",
             {
+                "run_id": report.run_id,
                 "status": report.status,
+                "file_hash": report.file_hash,
                 "warehouse": report.warehouse,
                 "warehouse_id": report.warehouse_id,
                 "duration_seconds": round(report.duration_seconds, 2),
@@ -252,10 +264,56 @@ class StockSyncService:
                 "note": report.note,
             },
         )
+        self._alert_if_needed(report, previous_status)
         return report
+
+    def _alert_if_needed(self, report: RunReport, previous_status: str) -> None:
+        """POST a JSON alert on status change, never on every pass.
+
+        Works with any webhook receiver (Telegram bridge, ntfy, a small
+        relay). The payload contains the run summary only, no token.
+        """
+        url = self.config.alert_webhook_url
+        if not url:
+            return
+        bad = report.status in {"error", "partial"}
+        recovered = previous_status in {"error", "partial"} and report.status == "ok"
+        if not bad and not recovered:
+            return
+        if bad and previous_status == report.status:
+            return  # already alerted, do not spam every minute
+        payload = json.dumps(
+            {
+                "event": "recovered" if recovered else "stock_sync_problem",
+                "run_id": report.run_id,
+                "status": report.status,
+                "warehouse": report.warehouse,
+                "updated": report.updated,
+                "failed": report.failed,
+                "problems": len(report.problems),
+                "error": report.error,
+                "finished_at": report.finished_at,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        try:
+            request = urllib.request.Request(
+                url,
+                data=payload,
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            urllib.request.urlopen(request, timeout=10).read()
+        except Exception as exc:  # alerting must never break sync
+            self.logger("alert_failed", {"error": str(exc)}, level="WARNING")
 
     def _run(self, report: RunReport, force_full: bool) -> None:
         snapshot = read_stocks_csv(self.config.stocks_csv_path)
+        report.file_hash = snapshot.content_hash[:16]
+        try:
+            report.file_size = self.config.stocks_csv_path.stat().st_size
+        except OSError:
+            report.file_size = 0
         report.file_missing = snapshot.missing
         report.file_empty = snapshot.empty
         report.total_rows = snapshot.total_rows

@@ -6,7 +6,9 @@ import sys
 import time
 from pathlib import Path
 
+from . import __version__
 from .config import Config
+from .csv_source import read_stocks_csv
 from .service import StockSyncService
 from .state import JsonLogger, StateStore
 from .status_server import start_status_server
@@ -44,6 +46,57 @@ def _confirm(question: str) -> bool:
         return False
 
 
+def _doctor(config, client, service) -> int:
+    """Read-only health check: config, token, warehouse, cards, CSV."""
+    ok = True
+
+    def check(label: str, good: bool, detail: str = "") -> None:
+        nonlocal ok
+        ok = ok and good
+        mark = "✓" if good else "✗"
+        print(f"{mark} {label}" + (f": {detail}" if detail else ""))
+
+    check("конфигурация", True, f"склад «{config.warehouse_name}», файл {config.stocks_csv_path}")
+    expiry = token_expiry_epoch(config.token)
+    if expiry is None:
+        check("токен", True, "не JWT, срок проверить нельзя")
+    else:
+        days = int((expiry - time.time()) // 86400)
+        check("токен", days >= 0, f"истекает через {days} дн.")
+    try:
+        warehouse = service.warehouse()
+        check(
+            "склад",
+            not warehouse.is_deleting,
+            f"{warehouse.name} ({warehouse.id})"
+            + (", на техработах" if warehouse.is_processing else ""),
+        )
+    except Exception as exc:
+        check("склад", False, str(exc))
+        warehouse = None
+    mapping: dict[str, int] = {}
+    try:
+        mapping = client.barcode_to_chrt_map()
+        check("карточки", bool(mapping), f"баркодов в карточках: {len(mapping)}")
+    except Exception as exc:
+        check("карточки", False, str(exc))
+    snapshot = read_stocks_csv(config.stocks_csv_path)
+    if snapshot.missing:
+        check("файл", False, f"{config.stocks_csv_path} не найден")
+    elif snapshot.empty:
+        check("файл", False, "пустой")
+    else:
+        unknown = sum(1 for row in snapshot.rows if row.barcode not in mapping)
+        check(
+            "файл",
+            True,
+            f"строк {snapshot.total_rows}, корректных {len(snapshot.rows)}, "
+            f"битых {len(snapshot.problems)}, неизвестных баркодов {unknown}",
+        )
+    print("Итог:", "всё готово к запуску" if ok else "есть проблемы, см. выше")
+    return 0 if ok else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="wb-stocks-sync",
@@ -61,6 +114,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--content-api-url", help="content API base URL")
     parser.add_argument("--marketplace-api-url", help="marketplace API base URL")
     parser.add_argument("--status-port", type=int, help="status page port")
+    parser.add_argument(
+        "--doctor",
+        action="store_true",
+        help="check config, token, warehouse, cards and CSV without writing",
+    )
+    parser.add_argument("--version", action="version", version=__version__)
     args = parser.parse_args(argv)
 
     config = Config.from_env()
@@ -127,6 +186,9 @@ def main(argv: list[str] | None = None) -> int:
         confirm=None if args.yes else _confirm,
     )
 
+    if args.doctor:
+        return _doctor(config, client, service)
+
     if args.once:
         report = service.run_once(force_full=args.full)
         print(
@@ -169,16 +231,29 @@ def main(argv: list[str] | None = None) -> int:
         stopping["flag"] = True
 
     signal.signal(signal.SIGTERM, _stop)
+    def file_stamp():
+        try:
+            stat = config.stocks_csv_path.stat()
+            return (stat.st_size, stat.st_mtime_ns)
+        except OSError:
+            return None
+
     try:
         while not stopping["flag"]:
             started = time.monotonic()
             service.run_once()
-            elapsed = time.monotonic() - started
+            stamp = file_stamp()
             deadline = time.monotonic() + max(
-                1.0, config.poll_interval_seconds - elapsed
+                1.0, config.poll_interval_seconds - (time.monotonic() - started)
             )
+            # Wake early when the exchange file changes instead of waiting
+            # for the next minute: check the stamp every 2 seconds and
+            # give the writer a short debounce to finish.
             while not stopping["flag"] and time.monotonic() < deadline:
-                time.sleep(min(1.0, deadline - time.monotonic()))
+                time.sleep(min(2.0, deadline - time.monotonic()))
+                if file_stamp() != stamp:
+                    time.sleep(2.0)
+                    break
     except KeyboardInterrupt:
         logger("service_stopped", {})
     finally:

@@ -55,6 +55,8 @@ def _pretty_message(event: str, data: dict[str, Any]) -> str:
         if days is not None and days < 0:
             return "Токен WB истёк, выпустите новый в кабинете продавца"
         return f"Токен WB истекает через {days} дн., выпустите новый заранее"
+    if event == "alert_failed":
+        return f"Не удалось отправить алерт: {data.get('error')}"
     if event == "service_stopped":
         return "Сервис остановлен"
     if event == "status_server_failed":
@@ -215,8 +217,19 @@ class StateStore:
         if not self.path.is_file():
             return {}
         try:
-            return json.loads(self.path.read_text(encoding="utf-8"))
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
         except (ValueError, OSError):
+            # Quarantine the broken file instead of silently losing it:
+            # the service starts fresh (full sync, with confirmation),
+            # and the evidence stays on disk for debugging.
+            try:
+                stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+                self.path.replace(
+                    self.path.with_suffix(self.path.suffix + f".corrupt-{stamp}")
+                )
+            except OSError:
+                pass
             return {}
 
     def save(self) -> None:
@@ -290,7 +303,20 @@ class StateStore:
 
     def set_report(self, report: dict[str, Any]) -> None:
         self.data["last_report"] = report
+        history = self.data.get("history") or []
+        history.append(
+            {
+                key: report.get(key)
+                for key in (
+                    "run_id", "finished_at", "status", "products", "changed",
+                    "updated", "failed", "duration_seconds",
+                )
+            }
+        )
+        self.data["history"] = history[-50:]
 
     @property
     def last_report(self) -> dict[str, Any]:
-        return self.data.get("last_report", {})
+        report = dict(self.data.get("last_report", {}))
+        report["history"] = self.data.get("history", [])
+        return report
