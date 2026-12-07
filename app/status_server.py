@@ -3,6 +3,8 @@ from __future__ import annotations
 import html
 import json
 import threading
+import time
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
@@ -43,6 +45,8 @@ td,th{{border:1px solid #ccc;padding:.35rem .6rem;text-align:left}}
 <p>Склад: {esc(report.get('warehouse'))} ({esc(report.get('warehouse_id'))})</p>
 <p>Последний проход: {esc(report.get('started_at'))} — {esc(report.get('finished_at'))}
 ({esc(report.get('duration_seconds'))} c)</p>
+<p>Проверено чтением обратно: {esc(report.get('verified'))}, запросов к API за проход:
+{esc(report.get('api_requests'))}, повторов: {esc(report.get('api_retries'))}</p>
 <p>Строк в файле: {esc(report.get('total_rows'))}, корректных: {esc(report.get('valid_rows'))},
 товаров: {esc(report.get('products'))}, изменилось: {esc(report.get('changed'))},
 обновлено: {esc(report.get('updated'))}, не прошло: {esc(report.get('failed'))}</p>
@@ -54,15 +58,38 @@ td,th{{border:1px solid #ccc;padding:.35rem .6rem;text-align:left}}
 </body></html>"""
 
 
+def report_age_seconds(report: dict) -> float | None:
+    finished = report.get("finished_at")
+    if not finished:
+        return None
+    try:
+        moment = datetime.fromisoformat(finished)
+    except ValueError:
+        return None
+    return max(0.0, time.time() - moment.timestamp())
+
+
 def start_status_server(
-    host: str, port: int, report_provider: Callable[[], dict]
+    host: str,
+    port: int,
+    report_provider: Callable[[], dict],
+    poll_interval_seconds: int = 60,
 ) -> ThreadingHTTPServer:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802 - http.server API
             report = report_provider()
             if self.path in {"/status.json", "/health"}:
+                age = report_age_seconds(report)
+                stale_after = max(180, poll_interval_seconds * 3)
+                fresh = age is not None and age <= stale_after
                 body = json.dumps(
-                    {"ok": report.get("status") in {"ok", "dry_run", "skipped"}, "report": report},
+                    {
+                        "ok": fresh
+                        and report.get("status") in {"ok", "dry_run", "skipped", "partial"},
+                        "stale": not fresh,
+                        "age_seconds": round(age, 1) if age is not None else None,
+                        "report": report,
+                    },
                     ensure_ascii=False,
                 ).encode("utf-8")
                 content_type = "application/json; charset=utf-8"

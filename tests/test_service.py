@@ -20,6 +20,8 @@ class FakeClient:
         self.fail_chrt = fail_chrt or set()
         self.sent: list[dict[int, int]] = []
         self.mapping_calls = 0
+        self.current: dict[int, int] = {}
+        self.stats = {"requests": 0, "retries": 0, "rate_limited": 0}
 
     def resolve_warehouse(self, name, warehouse_id):
         return Warehouse(id=warehouse_id or 686143, name=name)
@@ -29,9 +31,15 @@ class FakeClient:
         return dict(self.mapping)
 
     def update_stocks(self, warehouse_id, stocks):
+        self.stats["requests"] += 1
         if self.fail_chrt & set(stocks):
             raise WbApiError(400, "bad chrtId")
         self.sent.append(dict(stocks))
+        self.current.update(stocks)
+
+    def get_stocks(self, warehouse_id, chrt_ids):
+        self.stats["requests"] += 1
+        return {c: self.current[c] for c in chrt_ids if c in self.current}
 
 
 def make_config(tmp: Path, csv_path: Path, **overrides) -> Config:
@@ -218,6 +226,51 @@ class ServiceTest(unittest.TestCase):
             report = service.run_once()
             self.assertEqual(report.status, "error")
             self.assertEqual(client.sent, [])
+
+    def test_verification_mismatch_becomes_failure(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            csv_path = write_csv(tmp, "баркод;остаток\n111;10\n222;20\n")
+            client = FakeClient({"111": 1, "222": 2})
+            original_get = client.get_stocks
+
+            def lying_get(warehouse_id, chrt_ids):
+                result = original_get(warehouse_id, chrt_ids)
+                if 2 in result:
+                    result[2] = 999
+                return result
+
+            client.get_stocks = lying_get
+            service = make_service(tmp, make_config(tmp, csv_path), client)
+            report = service.run_once()
+            self.assertEqual(report.status, "partial")
+            self.assertEqual(report.verified, 1)
+            self.assertEqual(report.updated, 1)
+            self.assertIn("verification mismatch", report.failures[0]["error"])
+
+    def test_decreases_are_sent_before_increases(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            csv_path = write_csv(tmp, "баркод;остаток\n111;10\n222;20\n")
+            client = FakeClient({"111": 1, "222": 2})
+            config = make_config(tmp, csv_path, batch_size=1)
+            service = make_service(tmp, config, client)
+            self.assertEqual(service.run_once().status, "ok")
+            client.sent.clear()
+
+            write_csv(tmp, "баркод;остаток\n111;50\n222;0\n")
+            self.assertEqual(service.run_once().status, "ok")
+            self.assertEqual(client.sent, [{2: 0}, {1: 50}])
+
+    def test_stock_buffer_is_subtracted(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            csv_path = write_csv(tmp, "баркод;остаток\n111;10\n222;1\n")
+            client = FakeClient({"111": 1, "222": 2})
+            config = make_config(tmp, csv_path, stock_buffer=2)
+            service = make_service(tmp, config, client)
+            self.assertEqual(service.run_once().status, "ok")
+            self.assertEqual(client.sent, [{1: 8, 2: 0}])
 
     def test_zero_on_missing_file_zeroes_all_card_products(self):
         with tempfile.TemporaryDirectory() as tmp_name:

@@ -7,7 +7,7 @@ from typing import Callable
 from .config import Config
 from .csv_source import CsvChangedDuringRead, aggregate_by_chrt, read_stocks_csv
 from .state import JsonLogger, StateStore, now_iso
-from .wb_client import Warehouse, WbApiError, WbClient
+from .wb_client import Warehouse, WbApiError, WbClient, token_expiry_epoch
 
 MAX_REPORT_ITEMS = 100
 
@@ -29,6 +29,11 @@ class RunReport:
     updated: int = 0
     failed: int = 0
     batches: int = 0
+    verified: int = 0
+    api_requests: int = 0
+    api_retries: int = 0
+    token_expires_in_days: int | None = None
+    change_examples: list[dict] = field(default_factory=list)
     problems: list[dict] = field(default_factory=list)
     failures: list[dict] = field(default_factory=list)
     error: str = ""
@@ -51,6 +56,11 @@ class RunReport:
             "updated": self.updated,
             "failed": self.failed,
             "batches": self.batches,
+            "verified": self.verified,
+            "api_requests": self.api_requests,
+            "api_retries": self.api_retries,
+            "token_expires_in_days": self.token_expires_in_days,
+            "change_examples": self.change_examples[:20],
             "problems": self.problems[:MAX_REPORT_ITEMS],
             "failures": self.failures[:MAX_REPORT_ITEMS],
             "error": self.error,
@@ -138,9 +148,52 @@ class StockSyncService:
             )
             return accepted
 
+    def _verify(
+        self, warehouse_id: int, accepted: dict[int, int], report: RunReport
+    ) -> dict[int, int]:
+        """Read stocks back and compare.
+
+        PUT returns 204 even when a field name is misspelled and nothing
+        was updated, so the read-back is the only proof of delivery.
+        Mismatches become failures and are retried on the next pass.
+        """
+        if not accepted or self.config.dry_run or not self.config.verify_after_update:
+            return accepted
+        try:
+            actual = self.client.get_stocks(warehouse_id, list(accepted.keys()))
+        except WbApiError as exc:
+            report.note = (
+                f"verification read failed ({exc.status}: {exc.message}); "
+                "stocks were sent but not confirmed"
+            )
+            return accepted
+        confirmed: dict[int, int] = {}
+        for chrt_id, amount in accepted.items():
+            if actual.get(chrt_id) == amount:
+                confirmed[chrt_id] = amount
+            else:
+                report.failures.append(
+                    {
+                        "chrtId": chrt_id,
+                        "amount": amount,
+                        "status": None,
+                        "error": (
+                            f"verification mismatch: expected {amount}, "
+                            f"WB has {actual.get(chrt_id)}"
+                        ),
+                        "request_id": "",
+                    }
+                )
+        report.verified = len(confirmed)
+        return confirmed
+
     def run_once(self, force_full: bool = False) -> RunReport:
         report = RunReport()
         started = time.monotonic()
+        stats_before = dict(getattr(self.client, "stats", {}))
+        expiry = token_expiry_epoch(self.config.token)
+        if expiry is not None:
+            report.token_expires_in_days = int((expiry - time.time()) // 86400)
         self.logger(
             "run_started",
             {"csv": str(self.config.stocks_csv_path), "dry_run": self.config.dry_run},
@@ -159,6 +212,13 @@ class StockSyncService:
             report.error = f"{type(exc).__name__}: {exc}"
         report.finished_at = now_iso()
         report.duration_seconds = time.monotonic() - started
+        stats_after = getattr(self.client, "stats", {})
+        report.api_requests = stats_after.get("requests", 0) - stats_before.get(
+            "requests", 0
+        )
+        report.api_retries = stats_after.get("retries", 0) - stats_before.get(
+            "retries", 0
+        )
         report.failed = len(report.failures)
         if report.status == "running":
             if report.failures:
@@ -182,6 +242,9 @@ class StockSyncService:
                 "updated": report.updated,
                 "failed": report.failed,
                 "batches": report.batches,
+                "verified": report.verified,
+                "api_requests": report.api_requests,
+                "api_retries": report.api_retries,
                 "problems": len(report.problems),
                 "problem_examples": report.problems[:5],
                 "failure_examples": report.failures[:5],
@@ -202,6 +265,8 @@ class StockSyncService:
         warehouse = self.warehouse()
         report.warehouse = warehouse.name
         report.warehouse_id = warehouse.id
+        if warehouse.is_processing:
+            report.note = "warehouse is processing; WB may answer 406"
         context = self.state.context_key(
             self.config.marketplace_api_url,
             warehouse.id,
@@ -237,6 +302,11 @@ class StockSyncService:
                 mapping, _ = self._mapping(context, force_refresh=True)
                 totals, unknown = aggregate_by_chrt(snapshot.rows, mapping)
         report.problems.extend(p.to_dict() for p in unknown)
+        if self.config.stock_buffer:
+            totals = {
+                chrt: max(0, amount - self.config.stock_buffer)
+                for chrt, amount in totals.items()
+            }
         report.products = len(totals)
 
         if (
@@ -294,7 +364,19 @@ class StockSyncService:
                 for chrt, amount in totals.items()
                 if last_sent.get(chrt) != amount
             }
+        # Decreases first: an oversold item costs penalties, an item that
+        # appears on sale a minute later costs almost nothing.
+        to_send = dict(
+            sorted(
+                to_send.items(),
+                key=lambda item: item[1] - last_sent.get(item[0], item[1]),
+            )
+        )
         report.changed = len(to_send)
+        report.change_examples = [
+            {"chrtId": chrt, "from": last_sent.get(chrt), "to": amount}
+            for chrt, amount in list(to_send.items())[:20]
+        ]
 
         if (
             self.config.confirm_first_run
@@ -319,6 +401,7 @@ class StockSyncService:
             accepted.update(self._send_batch(warehouse.id, batch, report))
             if report.error.startswith("WB API auth error"):
                 break
+        accepted = self._verify(warehouse.id, accepted, report)
         report.updated = 0 if self.config.dry_run else len(accepted)
         if self.config.dry_run:
             report.note = "dry run: nothing was sent to WB"
@@ -376,6 +459,7 @@ class StockSyncService:
             accepted.update(self._send_batch(warehouse.id, batch, report))
             if report.error.startswith("WB API auth error"):
                 break
+        accepted = self._verify(warehouse.id, accepted, report)
         report.updated = 0 if self.config.dry_run else len(accepted)
         report.note = "stocks.csv missing or empty; all known stocks zeroed"
         if not self.config.dry_run:

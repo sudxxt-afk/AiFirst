@@ -29,6 +29,8 @@ _BOLD = "\033[1m"
 def _event_level(event: str, data: dict[str, Any]) -> str:
     if event in {"status_server_failed"}:
         return "ERROR"
+    if event == "token_expiring":
+        return "WARNING"
     if event == "wb_retry":
         return "WARNING"
     if event == "run_finished":
@@ -48,6 +50,11 @@ def _pretty_message(event: str, data: dict[str, Any]) -> str:
             f"склад «{data.get('warehouse_name')}»"
             + (" · dry-run" if data.get("dry_run") else "")
         )
+    if event == "token_expiring":
+        days = data.get("days_left")
+        if days is not None and days < 0:
+            return "Токен WB истёк, выпустите новый в кабинете продавца"
+        return f"Токен WB истекает через {days} дн., выпустите новый заранее"
     if event == "service_stopped":
         return "Сервис остановлен"
     if event == "status_server_failed":

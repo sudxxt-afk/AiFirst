@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import random
 import time
@@ -33,6 +34,26 @@ class WbApiError(Exception):
 class Warehouse:
     id: int
     name: str
+    is_deleting: bool = False
+    is_processing: bool = False
+
+
+def token_expiry_epoch(token: str) -> int | None:
+    """exp claim of a JWT token, without verifying the signature."""
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    try:
+        payload = parts[1] + "=" * (-len(parts[1]) % 4)
+        data = json.loads(base64.urlsafe_b64decode(payload))
+        exp = data.get("exp")
+        return int(exp) if exp is not None else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _host(url: str) -> str:
+    return url.split("/")[2] if "://" in url else url
 
 
 class WbClient:
@@ -61,16 +82,39 @@ class WbClient:
         self._sleep = sleep
         self._logger = logger or (lambda event, data: None)
         self._last_request_at = 0.0
+        self._next_allowed_at: dict[str, float] = {}
+        self.stats = {"requests": 0, "retries": 0, "rate_limited": 0}
 
-    def _pace(self) -> None:
-        if self.min_interval_seconds <= 0:
-            return
-        wait = self._last_request_at + self.min_interval_seconds - time.monotonic()
+    def _pace(self, url: str) -> None:
+        now = time.monotonic()
+        wait = self._next_allowed_at.get(_host(url), 0.0) - now
+        if self.min_interval_seconds > 0:
+            wait = max(
+                wait,
+                self._last_request_at + self.min_interval_seconds - now,
+            )
         if wait > 0:
             self._sleep(wait)
 
+    def _note_rate_limit_headers(self, url: str, headers) -> None:
+        """Respect X-Ratelimit-* headers instead of guessing pauses."""
+        if headers is None:
+            return
+        remaining = headers.get("X-Ratelimit-Remaining")
+        if remaining is not None:
+            try:
+                if int(remaining) <= 0:
+                    reset = headers.get("X-Ratelimit-Reset")
+                    delay = float(reset) if reset else self.min_interval_seconds
+                    self._next_allowed_at[_host(url)] = (
+                        time.monotonic() + min(300.0, max(0.2, delay))
+                    )
+            except ValueError:
+                pass
+
     def _request_once(self, method: str, url: str, body: dict | None) -> Any:
-        self._pace()
+        self._pace(url)
+        self.stats["requests"] += 1
         data = json.dumps(body).encode("utf-8") if body is not None else None
         request = urllib.request.Request(
             url,
@@ -80,11 +124,13 @@ class WbClient:
                 "Authorization": self._token,
                 "Content-Type": "application/json",
                 "Accept": "application/json",
+                "User-Agent": "AiFirst-WB-Stocks-Sync/1.0",
             },
         )
         self._last_request_at = time.monotonic()
         try:
             with urllib.request.urlopen(request, timeout=self.timeout_seconds) as resp:
+                self._note_rate_limit_headers(url, resp.headers)
                 raw = resp.read()
                 if not raw:
                     return None
@@ -105,7 +151,18 @@ class WbClient:
             except (ValueError, AttributeError):
                 pass
             error = WbApiError(exc.code, message, request_id)
-            error.retry_after = exc.headers.get("Retry-After") if exc.headers else None  # type: ignore[attr-defined]
+            # WB documents X-Ratelimit-Retry as the wait before a safe
+            # retry; Retry-After is the generic fallback.
+            error.retry_after = (  # type: ignore[attr-defined]
+                exc.headers.get("X-Ratelimit-Retry")
+                or exc.headers.get("Retry-After")
+                if exc.headers
+                else None
+            )
+            if exc.code == 429:
+                self.stats["rate_limited"] += 1
+                delay = self._retry_delay(error, 1)
+                self._next_allowed_at[_host(url)] = time.monotonic() + delay
             raise error from None
         except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
             raise WbApiError(None, f"network error: {exc}") from None
@@ -119,6 +176,7 @@ class WbClient:
                 attempt += 1
                 if not exc.retryable or attempt > self.max_retries:
                     raise
+                self.stats["retries"] += 1
                 delay = self._retry_delay(exc, attempt)
                 self._logger(
                     "wb_retry",
@@ -155,7 +213,12 @@ class WbClient:
     def list_warehouses(self) -> list[Warehouse]:
         data = self.request("GET", f"{self.marketplace_api_url}/api/v3/warehouses")
         return [
-            Warehouse(id=int(item["id"]), name=str(item.get("name", "")))
+            Warehouse(
+                id=int(item["id"]),
+                name=str(item.get("name", "")),
+                is_deleting=bool(item.get("isDeleting", False)),
+                is_processing=bool(item.get("isProcessing", False)),
+            )
             for item in (data or [])
         ]
 
@@ -164,19 +227,27 @@ class WbClient:
         if warehouse_id is not None:
             for warehouse in warehouses:
                 if warehouse.id == warehouse_id:
-                    return warehouse
+                    return self._check_warehouse(warehouse)
             raise WbApiError(None, f"warehouse id {warehouse_id} not found")
         def normalize(value: str) -> str:
             return " ".join(value.strip().casefold().split())
 
         matches = [w for w in warehouses if normalize(w.name) == normalize(name)]
         if len(matches) == 1:
-            return matches[0]
+            return self._check_warehouse(matches[0])
         available = ", ".join(f"{w.name} ({w.id})" for w in warehouses)
         raise WbApiError(
             None,
             f"warehouse named {name!r} not found or ambiguous. Available: {available}",
         )
+
+    @staticmethod
+    def _check_warehouse(warehouse: Warehouse) -> Warehouse:
+        if warehouse.is_deleting:
+            raise WbApiError(
+                None, f"warehouse {warehouse.name!r} ({warehouse.id}) is being deleted"
+            )
+        return warehouse
 
     def barcode_to_chrt_map(self) -> dict[str, int]:
         """Build barcode -> chrtId from all cards (sizes[].skus -> sizes[].chrtID)."""

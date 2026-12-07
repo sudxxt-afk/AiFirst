@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aifirst-wb-stocks-sync"
+version = "1.0.0"
+description = "Wildberries FBS stock sync service: stocks.csv to seller warehouse stocks by chrtId"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.setuptools]
+packages = ["app"]

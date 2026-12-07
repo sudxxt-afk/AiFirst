@@ -76,6 +76,8 @@ class Config:
     # 0 disables a guard.
     min_known_products_ratio: float = 0.2
     max_unknown_ratio: float = 0.9
+    verify_after_update: bool = True
+    stock_buffer: int = 0
     log_format: str = "auto"  # auto | pretty | json
     log_level: str = "INFO"
     log_color: str = "auto"  # auto | always | never
@@ -125,6 +127,8 @@ class Config:
                 1.0, max(0.0, _float("MIN_KNOWN_PRODUCTS_RATIO", 0.2))
             ),
             max_unknown_ratio=min(1.0, max(0.0, _float("MAX_UNKNOWN_RATIO", 0.9))),
+            verify_after_update=_bool("VERIFY_AFTER_UPDATE", True),
+            stock_buffer=max(0, _int("STOCK_BUFFER", 0)),
             log_format=os.getenv("LOG_FORMAT", "auto").strip().lower(),
             log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper(),
             log_color=os.getenv("LOG_COLOR", "auto").strip().lower(),

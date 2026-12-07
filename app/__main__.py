@@ -1,14 +1,33 @@
 from __future__ import annotations
 
 import argparse
+import signal
 import sys
 import time
+from pathlib import Path
 
 from .config import Config
 from .service import StockSyncService
 from .state import JsonLogger, StateStore
 from .status_server import start_status_server
-from .wb_client import WbClient
+from .wb_client import WbClient, token_expiry_epoch
+
+
+def _acquire_lock(state_path: Path):
+    """Refuse to run two copies against one account and state file."""
+    try:
+        import fcntl
+    except ImportError:
+        return None
+    lock_path = state_path.parent / "service.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = lock_path.open("w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return False
+    return handle
 
 
 def _confirm(question: str) -> bool:
@@ -71,6 +90,14 @@ def main(argv: list[str] | None = None) -> int:
         print("Copy .env.example to .env and fill it in.", file=sys.stderr)
         return 1
 
+    lock = _acquire_lock(config.state_path)
+    if lock is False:
+        print(
+            "another copy of the service is already running with this state",
+            file=sys.stderr,
+        )
+        return 1
+
     logger = JsonLogger(
         config.log_path,
         log_format=config.log_format,
@@ -86,6 +113,12 @@ def main(argv: list[str] | None = None) -> int:
         min_interval_seconds=config.request_min_interval_seconds,
         logger=logger,
     )
+    expiry = token_expiry_epoch(config.token)
+    if expiry is not None:
+        days_left = int((expiry - time.time()) // 86400)
+        if days_left < 14:
+            logger("token_expiring", {"days_left": days_left})
+
     service = StockSyncService(
         config=config,
         client=client,
@@ -112,7 +145,10 @@ def main(argv: list[str] | None = None) -> int:
     server = None
     try:
         server = start_status_server(
-            config.status_host, config.status_port, lambda: state.last_report
+            config.status_host,
+            config.status_port,
+            lambda: state.last_report,
+            poll_interval_seconds=config.poll_interval_seconds,
         )
     except OSError as exc:
         # A busy status port must not stop stock synchronization.
@@ -127,12 +163,22 @@ def main(argv: list[str] | None = None) -> int:
             "dry_run": config.dry_run,
         },
     )
+    stopping = {"flag": False}
+
+    def _stop(signum, frame):
+        stopping["flag"] = True
+
+    signal.signal(signal.SIGTERM, _stop)
     try:
-        while True:
+        while not stopping["flag"]:
             started = time.monotonic()
             service.run_once()
             elapsed = time.monotonic() - started
-            time.sleep(max(1.0, config.poll_interval_seconds - elapsed))
+            deadline = time.monotonic() + max(
+                1.0, config.poll_interval_seconds - elapsed
+            )
+            while not stopping["flag"] and time.monotonic() < deadline:
+                time.sleep(min(1.0, deadline - time.monotonic()))
     except KeyboardInterrupt:
         logger("service_stopped", {})
     finally:
